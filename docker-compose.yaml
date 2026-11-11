@@ -1,0 +1,262 @@
+#
+# docker-compose.yaml — локальный Hermes Agent для разработки (одна машина)
+#
+# Назначение: поднять на рабочей машине разработчика отдельный стек Hermes
+# Agent с доступом к локальным проектам, веб-поиском и собственным Docker-демоном
+# (Docker-in-Docker), не затрагивая серверный контур и демон хоста.
+#
+# Использование (обёртка сама готовит .env, креды и каталоги данных):
+#   ./run.sh                 запуск (образ берётся из реестра, если его нет локально)
+#   ./run.sh --pull          принудительно обновить образ
+#   ./run.sh --no-search     без SearXNG (только агент)
+#   ./run.sh --logs          логи агента (follow)
+#   ./run.sh --status        состояние контейнеров
+#   ./run.sh --down          остановить и удалить контейнеры
+#
+# Прямой вызов compose тоже работает, но тогда .env должен быть заполнен руками:
+#   docker compose up -d
+#
+# Что внутри стека:
+#   * hermes   — агент (gateway + dashboard + webapp) на официальном образе
+#                nousresearch/hermes-agent, без своей сборки;
+#   * dind     — отдельный Docker-демон для `docker` CLI внутри агента;
+#   * searxng  — локальный метапоиск для MCP-сервера searxng.
+#
+# Порты по умолчанию (все слушают 0.0.0.0, доступ закрыт basic-auth):
+#   9119 — dashboard (к нему подключается Hermes Desktop как к Remote Gateway);
+#   9123 — webapp (Desktop в браузере, отдаётся gateway'ем, порт 9120 внутри).
+#
+# Секретов в этом файле нет: ключи и пароли приходят из .env (git-ignored).
+# Конфиг модели тоже приходит из env (MODEL_*), см. scripts/init-config.sh.
+#
+# Второй стенд на той же машине: задайте свой STACK_NAME в .env (от него
+# зависят имя compose-проекта и имена контейнеров) плюс свои порты и подсеть.
+
+name: ${STACK_NAME:-hermes-dev}
+
+# HERMES_ENVIRONMENT_HINT — фактологический блок о среде контейнера для system
+# prompt агента (механизм ядра build_environment_hints). Текст литеральный:
+# ${...}-плейсхолдеры внутри него запрещены — compose интерполирует их.
+x-hermes-environment-hint: &hermes_environment_hint |-
+  HERMES_ENVIRONMENT_HINT=You are running INSIDE a Docker container (Linux), not on the
+  developer's machine. All tools — terminal, file operations, browser automation —
+  execute inside this container.
+
+  Data layout:
+  - /opt/data — agent state (sessions, memory, skills, config.yaml, .env). Write here
+    by default.
+  - /opt/data/projects — the developer's projects directory, bind-mounted read-write.
+    These are REAL files on the host: edits are persistent and visible immediately.
+    Treat this as the place to work on code; do not delete or rewrite unrelated
+    projects.
+  - There are no other host mounts.
+
+  Preinstalled software — use it directly, do NOT run pip/npm install for it:
+  - python3 with requests; the agent venv lives at /opt/hermes/.venv.
+  - chromium is bundled by the image; the built-in browser tool resolves it without
+    network downloads.
+  - node/npm, ffmpeg, git, ripgrep, uv are on PATH.
+
+  Docker:
+  - The host's /var/run/docker.sock is NOT mounted. The `docker` CLI talks to the
+    `dind` service of this stack (DOCKER_HOST=tcp://dind:2375): a separate daemon
+    with its own images and containers.
+  - The dind daemon mounts this container's /opt/data, so nested containers can bind
+    agent state directly (e.g. -v /opt/data:/work).
+  - The developer's projects are visible to nested containers at /projects (not at
+    /opt/data/projects): e.g. -v /projects/myapp:/work.
+  - Nested networks are allocated from 10.200.0.0/16; this stack uses 10.211.0.0/24.
+  - Inside a nested container 127.0.0.1 is that container's own loopback, not this one.
+
+  Web search is served by the `searxng` service of this stack (SEARXNG_URL). No
+  messaging platforms are configured: this agent is driven from Hermes Desktop or
+  from the webapp in a browser.
+
+# x-dind-common — общий рецепт Docker-in-Docker демона.
+#   * пул вложенных сетей вынесен из дефолтных 172.17–172.31, иначе маршруты
+#     вложенного dockerd конфликтуют с сетями внешнего демона;
+#   * DNS задан явно: вложенный dockerd отбрасывает 127.0.0.11 и уходит на
+#     публичный резолвер, который в закрытых сетях может быть недоступен;
+#   * conntrack поднимается обёрткой entrypoint: `sysctls:` на новых ядрах
+#     роняют старт контейнера.
+x-dind-common: &dind-common
+  image: docker:dind
+  restart: unless-stopped
+  privileged: true
+  command:
+    - --host=tcp://0.0.0.0:2375
+    - --default-address-pool=base=10.200.0.0/16,size=24
+  dns:
+    - ${DIND_DNS_1:-77.88.8.8}
+    - ${DIND_DNS_2:-77.88.8.1}
+  entrypoint:
+    - /bin/sh
+    - -c
+    - >-
+      sysctl -w net.netfilter.nf_conntrack_max=262144 || true;
+      sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=21600 || true;
+      sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=30 || true;
+      exec /usr/local/bin/dockerd-entrypoint.sh "$@"
+    - --
+  environment:
+    - DOCKER_TLS_CERTDIR=
+
+services:
+  hermes:
+    # Официальный образ, без локальной сборки: compose сам скачает его, если
+    # тега нет в демоне. Свои слои добавляйте отдельным Dockerfile и указывайте
+    # HERMES_IMAGE="имя-вашего-образа" в .env (см. README, раздел «Свой образ»).
+    image: ${HERMES_IMAGE:-nousresearch/hermes-agent}:${HERMES_TAG:-latest}
+    container_name: ${STACK_NAME:-hermes-dev}
+    hostname: ${STACK_NAME:-hermes-dev}
+    restart: unless-stopped
+    shm_size: 1g
+    # Docker-демон стека поднимается раньше агента (сервис `dind`), но его
+    # готовность не блокирует старт: `docker` CLI внутри агента может отвечать
+    # ошибкой первые секунды после запуска стека.
+    depends_on:
+      - dind
+    networks:
+      - hermes-dev-net
+    ports:
+      # Hermes Desktop (Settings → Gateways): dashboard агента.
+      # 0.0.0.0 — порт доступен из локальной сети, вход закрыт basic-auth.
+      - "0.0.0.0:${HERMES_DASHBOARD_PORT:-9119}:9119"
+      # Webapp: Desktop в браузере, отдаётся gateway'ем. Внутри 9120,
+      # на хосте 9123 (dashboard и webapp не должны пересекаться).
+      - "0.0.0.0:${HERMES_WEBAPP_PORT:-9123}:9120"
+    volumes:
+      # Данные агента: сессии, память, скиллы, рантайм-конфиг, .env.
+      - ./data:/opt/data
+      # Проекты хоста → /opt/data/projects. Путь и точка монтирования
+      # переопределяются (run.sh экспортирует абсолютный путь; при прямом
+      # `docker compose` берётся ../projects).
+      - ${PROJECTS_DIR:-../projects}:${PROJECTS_TARGET:-/opt/data/projects}:rw
+      # Overlay обязательных секций рантайм-конфига (deep-merge в init-config.sh).
+      - ./config.yaml:/opt/hermes/config.yaml:ro
+      # Опциональные overlay-файлы (*.yaml) — мержатся поверх базового overlay
+      # по алфавиту. Пример: подключение корпоративного MCP-шлюза поиска.
+      - ./config.d:/opt/hermes/config.d:ro
+      # Скрипт старта: слияние overlay + запуск агента (правится без пересборки).
+      - ./scripts/init-config.sh:/opt/hermes/init-config.sh:ro
+      # Docker-сокет хоста подключать НЕ рекомендуется: агент получит управление
+      # демоном хоста. При необходимости раскомментируйте строку и задайте
+      # DOCKER_HOST=unix:///var/run/docker.sock в environment.
+      # - /var/run/docker.sock:/var/run/docker.sock
+    command: ["/opt/hermes/init-config.sh", "gateway", "run"]
+    environment:
+      - *hermes_environment_hint
+      # UID/GID хост-пользователя: с ними создаются файлы в ./data и в
+      # смонтированных проектах. Должны совпадать с владельцем PROJECTS_DIR
+      # (на Linux — id -u / id -g).
+      - HERMES_UID=${HERMES_UID:-1000}
+      - HERMES_GID=${HERMES_GID:-1000}
+      # --- Dashboard (Hermes Desktop Remote Gateway) ---
+      # Non-loopback бинд требует auth-провайдера basic (fail-closed):
+      # без логина/пароля dashboard не стартует.
+      - HERMES_DASHBOARD=1
+      - HERMES_DASHBOARD_HOST=0.0.0.0
+      - HERMES_DASHBOARD_PORT=9119
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_USER:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_PASSWORD:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_SECRET:-}
+      # --- Модель (заполняется в рантайм-конфиг при первом старте) ---
+      - MODEL_DEFAULT=${MODEL_DEFAULT:-}
+      - MODEL_PROVIDER=${MODEL_PROVIDER:-auto}
+      - MODEL_BASE_URL=${MODEL_BASE_URL:-}
+      - MODEL_API_KEY=${MODEL_API_KEY:-}
+      # --- Ключи провайдеров (нужен ключ только выбранного провайдера) ---
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - GLM_API_KEY=${GLM_API_KEY:-}
+      - ZAI_API_KEY=${ZAI_API_KEY:-}
+      - MINIMAX_API_KEY=${MINIMAX_API_KEY:-}
+      - KIMI_API_KEY=${KIMI_API_KEY:-}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - XAI_API_KEY=${XAI_API_KEY:-}
+      # --- Docker (DinD-демон стека) ---
+      - DOCKER_HOST=tcp://dind:2375
+      # --- SearXNG MCP ---
+      - SEARXNG_URL=${SEARXNG_URL:-http://searxng:8080}
+      # --- Корпоративный MCP-шлюз поиска (опция, см. config.d/) ---
+      - MCP_GATEWAY_URL=${MCP_GATEWAY_URL:-}
+      - MCP_GATEWAY_KEY=${MCP_GATEWAY_KEY:-}
+      # 1 = стек поднят без SearXNG: init-config убирает локальный MCP searxng.
+      - HERMES_NO_SEARCH=${HERMES_NO_SEARCH:-0}
+    healthcheck:
+      # Готовность Remote Gateway проверяем TCP-коннектом к порту dashboard
+      # изнутри контейнера: это единственный надёжный признак.
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c 'import socket; socket.create_connection(("127.0.0.1", 9119), 2).close()'
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: ${HERMES_MEMORY_LIMIT:-8G}
+          cpus: "${HERMES_CPU_LIMIT:-4.0}"
+
+  # Docker-in-Docker демон стека: даёт агенту `docker` CLI
+  # (DOCKER_HOST=tcp://dind:2375) — отдельный демон, не демон хоста.
+  # Data-root — ./data/docker-dind (переживает пересоздание контейнера;
+  # удаление каталога = потеря образов песочницы).
+  # В dind смонтированы ./data (как /opt/data) и каталог проектов (как
+  # /projects): вложенные контейнеры видят те же файлы, но по этим путям —
+  # внутри вложенного контейнера каталог проектов называется /projects.
+  # API 2375 доступно только внутри сети стека (alias `dind`).
+  dind:
+    <<: *dind-common
+    container_name: ${STACK_NAME:-hermes-dev}-dind
+    volumes:
+      - ./data/docker-dind:/var/lib/docker
+      - ./data:/opt/data
+      # Проекты хоста для вложенных контейнеров (-v /projects/<проект>:/work).
+      - ${PROJECTS_DIR:-../projects}:/projects:rw
+    healthcheck:
+      # Информационный healthcheck: видно в `docker compose ps`, старт агента
+      # от него не зависит.
+      test:
+        - CMD-SHELL
+        - docker info >/dev/null 2>&1
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      hermes-dev-net:
+        aliases:
+          - dind
+
+  # SearXNG — локальный метапоиск для MCP-сервера searxng. Порт наружу не
+  # публикуется: агенту он нужен только по внутренней сети (SEARXNG_URL).
+  # Конфиг — ./searxng/settings.yml из репозитория (JSON-формат ответов включён,
+  # без него MCP не работает).
+  # Без SearXNG: ./run.sh --no-search.
+  searxng:
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    container_name: ${STACK_NAME:-hermes-dev}-searxng
+    restart: unless-stopped
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - BASE_URL=http://localhost:8080
+      - INSTANCE_NAME=HermesDevSearch
+    networks:
+      - hermes-dev-net
+
+networks:
+  # Своя сеть стека. Подсеть вынесена из дефолтных пулов dockerd (172.17–172.31)
+  # и из 10.200/16 (пул вложенного dind), поэтому стек можно держать запущенным
+  # одновременно с другими compose-проектами.
+  hermes-dev-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${HERMES_SUBNET:-10.211.0.0/24}

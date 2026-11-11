@@ -1,0 +1,35 @@
+# litellm-mcp.yaml.example — поиск через корпоративный MCP-шлюз litellm (omega)
+#
+# Назначение: заменить локальный SearXNG на MCP-шлюз кластера omega
+# (`https://ai.archeon.io/mcp`, Streamable HTTP). Шлюз отдаёт инструменты
+# нескольких серверов сразу:
+#   * searxng_mcp            — веб-поиск (движок Yandex Search API);
+#   * neuraldeep_search_mcp  — веб/Telegram-поиск, краулинг, транскрибация;
+#   * neuraldeep_book_mcp    — поиск по книге «Агенты и вайб-кодинг».
+#
+# Как включить:
+#   1. В .env задать MCP_GATEWAY_URL=https://ai.archeon.io/mcp и
+#      MCP_GATEWAY_KEY=<виртуальный ключ litellm>. Ключ должен иметь разрешение
+#      (mcp_permissions) на нужные MCP-серверы — выдаётся в админ-UI litellm.
+#   2. Скопировать этот файл в config.d/20-litellm-mcp.yaml.
+#   3. Запустить без локального поиска: ./run.sh --no-search
+#      (либо оставить SearXNG — тогда в конфиге будут оба источника поиска).
+#
+# Проверка контракта без агента:
+#   curl -s -X POST https://ai.archeon.io/mcp \
+#     -H "Authorization: Bearer $MCP_GATEWAY_KEY" \
+#     -H 'Content-Type: application/json' \
+#     -H 'Accept: application/json, text/event-stream' \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'
+#   Без ключа шлюз отвечает 401 authentication_required (fail-closed).
+#
+# Внимание: если MCP_GATEWAY_URL или MCP_GATEWAY_KEY не заданы, Hermes отвергает
+# такой сервер с ошибкой «ref is not set in this profile's .env» — это защита от
+# отправки литерала ${...} как Bearer-токена. Включайте файл только вместе с env.
+
+mcp_servers:
+  litellm-search:
+    url: ${env:MCP_GATEWAY_URL}
+    transport: http
+    headers:
+      Authorization: "Bearer ${env:MCP_GATEWAY_KEY}"
