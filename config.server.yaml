@@ -1,0 +1,23 @@
+# config.server.yaml — дополнительный overlay серверного режима
+#
+# Назначение: то, что отличается у серверного стека (docker-compose.server.yaml)
+# от локального: публичный HTTPS-адрес webapp и доверие к reverse-proxy Caddy.
+# Монтируется в контейнер как /opt/hermes/config.server.yaml и подмешивается
+# ПОСЛЕ базового config.yaml и config.d/*.yaml (переменная HERMES_EXTRA_OVERLAY
+# в scripts/init-config.sh). Секретов нет — только ${env:...}-ссылки.
+#
+# public_url фиксирует канонический origin (Origin-проверка, cookie, редиректы);
+# при бинде 0.0.0.0 Host-guard не защищает — снаружи только Caddy.
+# dashboard.trusted_proxies — ровно статический IP Caddy (/32 из
+# HERMES_TRUSTED_PROXY_IP): только его X-Forwarded-Proto/For принимаются, иначе
+# любой контейнер сети стека мог бы подделать IP/схему. Caddy в compose имеет
+# фиксированный адрес в сети стека (HERMES_TRUSTED_PROXY_IP).
+webapp:
+  enabled: true
+  host: 0.0.0.0
+  port: 9120
+  public_url: ${env:WEBAPP_PUBLIC_URL}
+
+dashboard:
+  trusted_proxies:
+    - ${env:WEBAPP_TRUSTED_PROXY_CIDR}

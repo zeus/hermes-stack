@@ -1,0 +1,262 @@
+#
+# docker-compose.server.yaml — серверный Hermes Agent за Caddy (HTTPS + webapp)
+#
+# Назначение: развернуть Hermes Agent на сервере так, чтобы снаружи был только
+# Caddy на 80/443 с автоматическим TLS, а браузер после входа по логину/паролю
+# открывал webapp (Desktop-бандл) на корневом адресе. Самый webapp-listener
+# (9120) наружу не публикуется; сокет Docker хоста не монтируется.
+#
+# Использование (обёртка сама готовит .env.server, креды и каталоги):
+#   cp .env.server.example .env.server   # заполнить HERMES_DOMAIN, MODEL_*, PROJECTS_DIR
+#   ./server.sh                          # поднять стек
+#   ./server.sh --logs / --status / --down / --pull
+#   ./server.sh --no-search              # без локального SearXNG
+#   ./server.sh --docker                 # + опциональный DinD-песочница
+#
+# Прямой вызов compose:
+#   docker compose --env-file .env.server -f docker-compose.server.yaml up -d
+# (PROJECTS_DIR, HERMES_DOMAIN, WEBAPP_PUBLIC_URL, MODEL_DEFAULT, ключ модели и
+#  непустые HERMES_DASHBOARD_PASSWORD/_SECRET обязательны; проще — ./server.sh).
+#
+# Сервисы:
+#   * hermes   — агент (gateway + webapp) на официальном образе; порт 9120
+#                только во внутренней сети;
+#   * caddy    — reverse proxy, автоматический HTTPS (Let's Encrypt) и
+#                редирект HTTP→HTTPS; единственный сервис с внешними портами;
+#   * searxng  — локальный метапоиск для MCP-сервера searxng;
+#   * dind     — опциональный (профиль docker) Docker-in-Docker демон.
+#
+# Вход в webapp: basic-auth (логин/пароль из .env.server, генерирует server.sh),
+# роль sign-in gate выполняет встроенный провайдер basic gateway'я. Через
+# Caddy приходят X-Forwarded-Proto/For: они принимаются только от статического
+# IP Caddy (dashboard.trusted_proxies = HERMES_TRUSTED_PROXY_IP/32).
+#
+# Секретов в этом файле нет: ключи и пароли приходят из .env.server (git-ignored).
+
+name: ${STACK_NAME:-hermes-server}
+
+# HERMES_ENVIRONMENT_HINT — фактологический блок о среде для system prompt
+# агента (текст литеральный, ${...}-плейсхолдеры внутри запрещены).
+x-hermes-server-environment-hint: &hermes_server_environment_hint |-
+  HERMES_ENVIRONMENT_HINT=You are running INSIDE a Docker container on a server, not on the
+  user's machine. All tools — terminal, file operations, browser automation — execute
+  inside this container.
+
+  Data layout:
+  - /opt/data — agent state (sessions, memory, skills, config.yaml, .env). Write here
+    by default.
+  - /opt/data/projects — the owner's projects directory, bind-mounted read-write.
+    These are REAL files on the host: edits are persistent and visible immediately.
+    Treat this as the place to work on code; do not delete or rewrite unrelated
+    projects.
+  - /opt/data/mounts/* — optional extra host folders expressly mounted read-only by
+    the stack owner. Only explicitly mounted paths exist in this container.
+
+  Preinstalled software — use it directly, do NOT run pip/npm install for it:
+  - python3 with requests; the agent venv lives at /opt/hermes/.venv.
+  - chromium is bundled by the image; the built-in browser tool resolves it without
+    network downloads.
+  - node/npm, ffmpeg, git, ripgrep, uv are on PATH.
+
+  Docker:
+  - The host's /var/run/docker.sock is NOT mounted. If DOCKER_HOST is set (the
+    optional `--docker` profile), the `docker` CLI talks to the isolated `dind`
+    service of this stack (its own daemon and images). If DOCKER_HOST is empty,
+    no Docker daemon is available inside this container.
+  - When enabled, the dind daemon mounts this container's /opt/data, so nested
+    containers can bind agent state directly (e.g. -v /opt/data:/work).
+  - When enabled, the owner's projects are visible to nested containers at
+    /projects (not at /opt/data/projects): e.g. -v /projects/myapp:/work.
+  - Nested networks are allocated from 10.200.0.0/16; this stack uses its own
+    dedicated bridge subnet (HERMES_SUBNET).
+  - Inside a nested container 127.0.0.1 is that container's own loopback, not this one.
+
+  Web access: the gateway serves the webapp (Desktop workspace) on port 9120 inside
+  this container; a Caddy reverse proxy terminates HTTPS and is the only externally
+  published service. Web search is served by the `searxng` service of this stack
+  (SEARXNG_URL). No messaging platforms are configured.
+
+# x-dind-common — общий рецепт Docker-in-Docker демона (профиль docker).
+x-dind-common: &dind-common
+  image: docker:dind
+  restart: unless-stopped
+  privileged: true
+  command:
+    - --host=tcp://0.0.0.0:2375
+    - --default-address-pool=base=10.200.0.0/16,size=24
+  dns:
+    - ${DIND_DNS_1:-77.88.8.8}
+    - ${DIND_DNS_2:-77.88.8.1}
+  entrypoint:
+    - /bin/sh
+    - -c
+    - >-
+      sysctl -w net.netfilter.nf_conntrack_max=262144 || true;
+      sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=21600 || true;
+      sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=30 || true;
+      exec /usr/local/bin/dockerd-entrypoint.sh "$@"
+    - --
+  environment:
+    - DOCKER_TLS_CERTDIR=
+  deploy:
+    resources:
+      limits:
+        memory: ${DIND_MEMORY_LIMIT:-4G}
+        cpus: "${DIND_CPU_LIMIT:-2.0}"
+
+services:
+  hermes:
+    image: ${HERMES_IMAGE:-nousresearch/hermes-agent}:${HERMES_TAG:-latest}
+    container_name: ${STACK_NAME:-hermes-server}
+    hostname: ${STACK_NAME:-hermes-server}
+    restart: unless-stopped
+    shm_size: 1g
+    expose:
+      - "9120"
+    networks:
+      - hermes-server-net
+    volumes:
+      # Данные агента (отдельный каталог от локального стека).
+      - ./data/server:/opt/data
+      # Проекты хоста → /opt/data/projects. Путь обязателен и абсолютный.
+      - ${PROJECTS_DIR:?Set PROJECTS_DIR to the host projects directory (see README)}:${PROJECTS_TARGET:-/opt/data/projects}:rw
+      # Overlay: базовый + серверный (public_url, trusted_proxies) + config.d.
+      - ./config.yaml:/opt/hermes/config.yaml:ro
+      - ./config.server.yaml:/opt/hermes/config.server.yaml:ro
+      - ./config.d:/opt/hermes/config.d:ro
+      - ./scripts/init-config.sh:/opt/hermes/init-config.sh:ro
+      # Docker-сокет хоста не монтируем намеренно.
+    command: ["/opt/hermes/init-config.sh", "gateway", "run"]
+    environment:
+      - *hermes_server_environment_hint
+      - HERMES_UID=${HERMES_UID:-1000}
+      - HERMES_GID=${HERMES_GID:-1000}
+      # --- Webapp / sign-in gate (единый фронт за Caddy) ---
+      - HERMES_DASHBOARD=0
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_USER:-admin}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_PASSWORD:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_SECRET:-}
+      # Опционально: deployment-токен для Hermes Desktop/Mobile (Session token).
+      - HERMES_DASHBOARD_SESSION_TOKEN=${HERMES_SESSION_TOKEN:-}
+      # Публичный HTTPS-адрес (вычисляет server.sh с учётом HERMES_HTTPS_PORT;
+      # для прямого compose задайте https://<домен>[:<порт>]).
+      - WEBAPP_PUBLIC_URL=${WEBAPP_PUBLIC_URL:?Set WEBAPP_PUBLIC_URL=https://<domain>[:port] or run via ./server.sh}
+      # Доверенный прокси — только статический IP Caddy (не вся подсеть): иначе
+      # X-Forwarded-* мог бы подделать любой контейнер сети стека.
+      - WEBAPP_TRUSTED_PROXY_CIDR=${HERMES_TRUSTED_PROXY_IP:-10.213.0.10}/32
+      # Дополнительный overlay с public_url/trusted_proxies.
+      - HERMES_EXTRA_OVERLAY=/opt/hermes/config.server.yaml
+      # --- Модель (заполняется в рантайм-конфиг при первом старте) ---
+      - MODEL_DEFAULT=${MODEL_DEFAULT:-}
+      - MODEL_PROVIDER=${MODEL_PROVIDER:-auto}
+      - MODEL_BASE_URL=${MODEL_BASE_URL:-}
+      - MODEL_API_KEY=${MODEL_API_KEY:-}
+      # --- Ключи провайдеров ---
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - GLM_API_KEY=${GLM_API_KEY:-}
+      - ZAI_API_KEY=${ZAI_API_KEY:-}
+      - MINIMAX_API_KEY=${MINIMAX_API_KEY:-}
+      - KIMI_API_KEY=${KIMI_API_KEY:-}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - XAI_API_KEY=${XAI_API_KEY:-}
+      # --- Docker (опциональный DinD, профиль docker) ---
+      - DOCKER_HOST=${HERMES_DOCKER_HOST:-}
+      # --- SearXNG MCP ---
+      - SEARXNG_URL=${SEARXNG_URL:-http://searxng:8080}
+      - MCP_GATEWAY_URL=${MCP_GATEWAY_URL:-}
+      - MCP_GATEWAY_KEY=${MCP_GATEWAY_KEY:-}
+      - HERMES_NO_SEARCH=${HERMES_NO_SEARCH:-0}
+    healthcheck:
+      # Готовность именно gateway+webapp: /api/status отдаёт 200 только когда
+      # gateway поднят (до этого — 503 gateway_not_ready); TCP-порт недостаточно.
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c 'import urllib.request; r=urllib.request.urlopen("http://127.0.0.1:9120/api/status", timeout=3); assert r.status == 200'
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: ${HERMES_MEMORY_LIMIT:-8G}
+          cpus: "${HERMES_CPU_LIMIT:-4.0}"
+
+  # Caddy — единственный сервис с внешними портами. Автоматически получает и
+  # продлевает TLS-сертификат для HERMES_DOMAIN (нужны DNS-запись на сервер и
+  # доступные 80/443). Для localhost Caddy использует внутренний CA (самоподписанный).
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2}
+    container_name: ${STACK_NAME:-hermes-server}-caddy
+    restart: unless-stopped
+    ports:
+      - "${HERMES_HTTP_PORT:-80}:80"
+      - "${HERMES_HTTPS_PORT:-443}:443"
+      - "${HERMES_HTTPS_PORT:-443}:443/udp"
+    environment:
+      - HERMES_DOMAIN=${HERMES_DOMAIN:?Set HERMES_DOMAIN in .env.server (bare hostname)}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy/data:/data
+      - ./data/caddy/config:/config
+    depends_on:
+      hermes:
+        condition: service_healthy
+    networks:
+      hermes-server-net:
+        # Статический IP: он же единственный доверенный прокси в
+        # dashboard.trusted_proxies (WEBAPP_TRUSTED_PROXY_CIDR = /32).
+        ipv4_address: ${HERMES_TRUSTED_PROXY_IP:-10.213.0.10}
+
+  # Опциональный Docker-in-Docker (профиль docker): ./server.sh --docker.
+  # privileged-контейнер: включайте осознанно; для жёсткой границы — отдельная ВМ.
+  dind:
+    <<: *dind-common
+    profiles: ["docker"]
+    container_name: ${STACK_NAME:-hermes-server}-dind
+    volumes:
+      - ./data/server/docker-dind:/var/lib/docker
+      - ./data/server:/opt/data
+      - ${PROJECTS_DIR:?Set PROJECTS_DIR to the host projects directory (see README)}:/projects:rw
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - docker info >/dev/null 2>&1
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      hermes-server-net:
+        aliases:
+          - dind
+
+  # SearXNG — локальный метапоиск для MCP-сервера searxng. Порт наружу не
+  # публикуется. Отключить: ./server.sh --no-search.
+  searxng:
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    container_name: ${STACK_NAME:-hermes-server}-searxng
+    restart: unless-stopped
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - BASE_URL=http://localhost:8080
+      - INSTANCE_NAME=HermesServerSearch
+    networks:
+      - hermes-server-net
+
+networks:
+  # Сеть серверного стека: 10.213.0.0/24, вне дефолтных пулов и пула DinD.
+  # Caddy имеет в ней статический адрес HERMES_TRUSTED_PROXY_IP (только он
+  # доверенный прокси в dashboard.trusted_proxies). При смене HERMES_SUBNET
+  # проверьте, что подсеть не занята, и задайте IP из новой подсети.
+  hermes-server-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${HERMES_SUBNET:-10.213.0.0/24}

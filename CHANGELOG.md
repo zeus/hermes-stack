@@ -1,5 +1,61 @@
 # CHANGELOG
 
+## 2026-12-28 — публичная упаковка: серверный режим с Caddy, единый webapp и безопасный локальный режим
+
+Репозиторий подготовлен к публичному использованию: описана изоляция и модель
+угроз, добавлен серверный деплой с HTTPS-фронтом, локальный DinD вынесен в
+опциональный профиль, а документация закрывает Hermes Desktop, device-chat-gate
+и Bitwarden.
+
+- `docker-compose.server.yaml` + `server.sh` + `Caddyfile`: серверный стек
+  `caddy` → `hermes` → webapp-listener; наружу публикуются только 80/443
+  Caddy, TLS получается автоматически; вход — логин/пароль (basic-auth gate
+  Hermes); порт 9120 наружу не публикуется. Caddy получает статический IP
+  (`HERMES_TRUSTED_PROXY_IP`) и только он — доверенный прокси для
+  `X-Forwarded-*`; healthcheck проверяет `/api/status` (не просто TCP-порт),
+  Caddy стартует после healthy. `WEBAPP_PUBLIC_URL` собирается с учётом
+  `HERMES_HTTPS_PORT`; `server.sh --down/--logs/--status` работают без
+  `.env.server`.
+- `config.server.yaml` + `HERMES_EXTRA_OVERLAY` в `scripts/init-config.sh`:
+  серверный overlay задаёт `webapp.public_url` (https://<домен>) и
+  `dashboard.trusted_proxies = HERMES_TRUSTED_PROXY_IP/32` (только Caddy);
+  overlay грузятся без
+  комментариев (иначе ruamel переносил комментарии в чужие ключи и ломал YAML
+  при `--no-search`/пустом `mcp_servers`).
+- `docker-compose.yaml`: единый фронт на 9120 — `HERMES_DASHBOARD=0`, webapp и
+  `/api/ws` отдаёт gateway; убраны отдельные порты dashboard/webapp (9119/9123),
+  healthcheck переведён на 9120; добавлен опциональный `HERMES_SESSION_TOKEN`.
+- DinD по умолчанию выключен: сервис `dind` перенесён в профиль `docker`
+  (`./run.sh --docker`, `./server.sh --docker`), без флага раннее поднятый
+  контейнер dind удаляется; это убирает privileged-контейнер из режима по
+  умолчанию.
+- `HERMES_TAG` по умолчанию `latest` (версия больше не запинена на v0.23.0);
+  для воспроизводимости тег можно зафиксировать в env.
+- `PROJECTS_DIR` в compose обязателен (`:?...`), `docker-compose.mounts.example.yaml`
+  + автоподхват `docker-compose.mounts.yaml` обёртками — дополнительные каталоги
+  хоста без правки compose.
+- `run.sh`/`server.sh`: новые сценарии (`--docker`, серверные обёртки), генерация
+  кредов, проверки домена/каталогов/UID, ожидание healthcheck, сводка с URL и
+  инструкцией для Hermes Desktop.
+- Документация: `README.md` (русский) и `README.en.md` (English) — маркетинговые
+  тезисы, локальный и серверный режимы, проекты и доп. каталоги, подключение
+  Hermes Desktop и несколько инстансов, `hermes-device-chat-gate`, Bitwarden /
+  Vaultwarden, безопасность и диагностика; `MARKETING.md` — формулы для анонсов;
+  `LICENSE` (MIT); `config.d/` пример обезличен.
+
+## 2026-11-15 — подсеть стека вынесена из-под сети соседнего compose-проекта
+
+Локальный стек, поднятый внутри dind другого стенда, занимал подсеть
+`10.211.0.0/24` — ту же, что сеть внешнего стека. В netns dind появлялись два
+маршрута на одну подсеть, и связь «агент ↔ dind» умирала: `dockerd` жив,
+порт 2375 из агента таймаутится, рестарт dind не помогал.
+
+- `docker-compose.yaml`: дефолт `HERMES_SUBNET` — `10.212.0.0/24`;
+- `.env.example`, `README.md`: дефолт и объяснение, почему `10.211.0.0/24`
+  использовать нельзя;
+- существующий стек с прежней подсетью нужно пересоздать (`docker compose down`
+  + `up -d`), иначе маршрут вернётся.
+
 ## 2026-11-10 — стенд собран и прошёл ревью
 
 Первая версия локального стенда для разработчиков.
@@ -53,10 +109,9 @@
 
 - `config.d/` — каталог опциональных overlay-конфигов: `*.yaml` монтируются в
   контейнер и сливаются поверх базового `config.yaml` по алфавиту.
-- `config.d/litellm-mcp.yaml.example` — готовый блок для поиска через
-  `https://ai.archeon.io/mcp` (Streamable HTTP, `Authorization: Bearer
-  <виртуальный ключ litellm>`): searxng + neuraldeep search/book в одном
-  MCP-сервере `litellm-search`.
+- `config.d/litellm-mcp.yaml.example` — готовый блок для внешнего MCP-шлюза
+  (Streamable HTTP, Bearer-токен из env): поисковые инструменты в одном
+  remote MCP-сервере `gateway-search`.
 - `.env.example`: `MCP_GATEWAY_URL` / `MCP_GATEWAY_KEY`; compose прокидывает их в
   контейнер, пустые значения приводят к отказу Hermes от сервера (fail-closed,
   литерал `${...}` в Bearer не подставляется).

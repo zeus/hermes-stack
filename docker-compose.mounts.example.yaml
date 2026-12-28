@@ -1,0 +1,32 @@
+# docker-compose.mounts.example.yaml — дополнительные каталоги хоста (опция)
+#
+# Назначение: дать агенту доступ к ещё нескольким каталогам с хоста, кроме
+# PROJECTS_DIR. Файл-пример не применяется автоматически (суффикс .example).
+# Чтобы включить:
+#   cp docker-compose.mounts.example.yaml docker-compose.mounts.yaml
+#   # отредактировать пути ниже
+#   ./run.sh            # или ./server.sh — обёртки подхватят файл сами
+# Для прямого compose добавьте его после основного:
+#   docker compose -f docker-compose.yaml -f docker-compose.mounts.yaml up -d
+#
+# Правила:
+#   * источники — абсолютные пути хоста; цели — новые каталоги внутри контейнера
+#     (рекомендуется /opt/data/mounts/<name>), точку /opt/data и projects не
+#     перекрывать;
+#   * лишние каталоги монтируйте read-only (:ro), если агенту не нужно писать;
+#   * файлы с личными путями не коммитьте (docker-compose.mounts.yaml в .gitignore).
+#   * если включён --docker (dind), для доступа из вложенных контейнеров
+#     продублируйте каталог в сервисе dind (пример закомментирован ниже).
+
+services:
+  hermes:
+    volumes:
+      - /home/you/docs:/opt/data/mounts/docs:ro
+      # - /home/you/datasets:/opt/data/mounts/datasets:ro
+      # - /mnt/share/audio:/opt/data/mounts/audio:rw
+
+  # Пример для опционального DinD (профиль docker): вложенные контейнеры видят
+  # эти каталоги по указанным внутри dind путям.
+  # dind:
+  #   volumes:
+  #     - /home/you/docs:/projects-extra/docs:ro

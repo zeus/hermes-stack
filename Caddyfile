@@ -1,0 +1,29 @@
+# Caddyfile — HTTPS reverse proxy серверного стека (docker-compose.server.yaml)
+#
+# Адрес сайта берётся из HERMES_DOMAIN (голое имя хоста, без схемы). Caddy сам
+# получает и продлевает Let's Encrypt сертификат (нужны DNS-запись на сервер и
+# открытые 80/443) и редиректит HTTP→HTTPS. Для localhost выдаёт внутренний
+# самоподписанный сертификат: при HERMES_HTTPS_PORT=8443 проверка —
+# curl -k https://localhost:8443 (при стандартном порте — просто https://localhost).
+#
+# Проксируется только webapp-listener gateway'я (9120). Вход (логин/пароль)
+# проверяет сам Hermes на стороне приложения — Caddy лишь терминирует TLS и
+# передаёт X-Forwarded-Proto/For (доверенный прокси — статический IP Caddy в
+# config.server.yaml: dashboard.trusted_proxies = HERMES_TRUSTED_PROXY_IP/32).
+{$HERMES_DOMAIN:localhost} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+	# Ограничение размера запроса (вложения/изображения в чат).
+	request_body {
+		max_size 256MB
+	}
+	reverse_proxy hermes:9120 {
+		# Не буферизовать поток ответа (SSE/streaming tool output).
+		flush_interval -1
+	}
+}

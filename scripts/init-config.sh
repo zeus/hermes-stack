@@ -13,7 +13,9 @@
 #      сохраняется между перезапусками контейнера;
 #   3. слить overlay /opt/hermes/config.yaml (смонтирован из репозитория) в
 #      рантайм-конфиг, чтобы обязательные секции (webapp, memory, MCP searxng)
-#      были на месте при каждом старте, даже если агент их перезапишет;
+#      были на месте при каждом старте, даже если агент их перезапишет; затем
+#      опциональные config.d/*.yaml и HERMES_EXTRA_OVERLAY (серверный overlay
+#      с public_url и trusted_proxies);
 #   4. запустить переданную команду (`gateway run`) от venv агента.
 #
 # YAML разбирается ruamel.yaml (round-trip: комментарии и порядок ключей
@@ -94,6 +96,27 @@ def load_document(path: str):
     return document, writer
 
 
+def load_plain(path: str):
+    """Прочитать overlay без комментариев (только данные).
+
+    Комментарии overlay-файлов не переносятся в рантайм-конфиг: ruamel при
+    слиянии прикрепляет их к чужим ключам и может испортить отступы (а пустой
+    dict с комментариями выгружается невалидно). Рантайм-конфиг читается и
+    пишется round-trip — его собственные комментарии сохраняются.
+    """
+    try:
+        from ruamel.yaml import YAML as RuamelYAML
+
+        engine = RuamelYAML(typ="safe")
+        with open(path) as handle:
+            return engine.load(handle) or {}
+    except ImportError:
+        import yaml as pyyaml
+
+        with open(path) as handle:
+            return pyyaml.safe_load(handle) or {}
+
+
 def digest(path: str) -> str:
     """sha256 файла — по нему отличаем нетронутый шаблон от правок пользователя."""
     with open(path, "rb") as handle:
@@ -152,12 +175,22 @@ if os.environ.get("MODEL_API_KEY", "").strip():
 # Overlay: обязательные секции поверх рантайм-конфига. init_drop_keys удаляются
 # до слияния (deep-merge не умеет удалять) и в итоговый конфиг не попадают.
 # Порядок: базовый overlay репозитория, затем опциональные файлы ./config.d/*.yaml
-# по алфавиту (позже = приоритетнее).
+# по алфавиту, затем дополнительный overlay режима (HERMES_EXTRA_OVERLAY —
+# серверный config.server.yaml) последним, чтобы его секции были приоритетнее.
 overlay_files = [overlay_path] + sorted(glob.glob(os.path.join(overlay_dir, "*.yaml")))
+extra_overlay = os.environ.get("HERMES_EXTRA_OVERLAY", "").strip()
+if extra_overlay:
+    if os.path.isfile(extra_overlay):
+        overlay_files.append(extra_overlay)
+    else:
+        print(
+            f"[init-config] ВНИМАНИЕ: HERMES_EXTRA_OVERLAY={extra_overlay} не найден",
+            file=sys.stderr,
+        )
 for path in overlay_files:
     if not os.path.isfile(path):
         continue
-    overlay, _ = load_document(path)
+    overlay = load_plain(path)
     for dotted in overlay.pop("init_drop_keys", None) or []:
         drop_dotted_key(cfg, dotted)
     merge_in_place(cfg, overlay)

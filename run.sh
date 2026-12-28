@@ -1,41 +1,17 @@
 #!/usr/bin/env bash
 #
-# run.sh — запуск локального стека Hermes Agent (docker-compose.yaml)
-#
-# Назначение: одна команда для подъёма локальной песочницы агента на машине
-# разработчика — с доступом к каталогу проектов и с открытым портом dashboard
-# для подключения Hermes Desktop.
-#
-# Что делает скрипт (по шагам):
-#   1. проверяет Docker CLI и доступность демона;
-#   2. создаёт .env из .env.example (и просит заполнить, если модели нет);
-#   3. генерирует пароль/секрет dashboard, если они пусты;
-#   4. находит каталог проектов (PROJECTS_DIR → ../projects → родитель);
-#   5. готовит ./data и конфиг SearXNG;
-#   6. поднимает контейнеры (образ скачивается автоматически, если его нет);
-#   7. ждёт healthcheck dashboard и печатает адреса/креды для Hermes Desktop.
-#
-# Использование:
-#   ./run.sh                 запуск
-#   ./run.sh --pull          принудительно обновить образ из реестра
-#   ./run.sh --no-search     без SearXNG (только агент)
-#   ./run.sh --logs          логи агента в реальном времени
-#   ./run.sh --status        состояние контейнеров стека
-#   ./run.sh --down          остановить и удалить контейнеры
-#   ./run.sh --help          эта справка
-#
-# Переменные окружения (перекрывают .env):
-#   PROJECTS_DIR            каталог проектов хоста (по умолчанию ../projects)
-#   PROJECTS_TARGET         точка монтирования в контейнере
-#   HERMES_DASHBOARD_PORT   host-порт dashboard (по умолчанию 9119)
-#   HERMES_WEBAPP_PORT      host-порт webapp (по умолчанию 9123)
-#   DOCKER_BIN              путь к docker CLI (по умолчанию docker из PATH)
+# run.sh — локальный запуск Hermes Agent (docker-compose.yaml): проверяет Docker,
+# готовит .env (креды webapp-gate генерирует сам), находит PROJECTS_DIR, поднимает
+# стек (hermes + SearXNG; dind — только с --docker) и ждёт healthcheck webapp 9120.
+# Флаги: --docker | --pull | --no-search | --logs | --status | --down | --help.
+# Env: PROJECTS_DIR, PROJECTS_TARGET, HERMES_WEBAPP_PORT, DOCKER_BIN.
 
 set -euo pipefail
 
 # --- Константы ---------------------------------------------------------------
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="docker-compose.yaml"
+MOUNTS_FILE="docker-compose.mounts.yaml"
 ENV_FILE="$ROOT_DIR/.env"
 DATA_DIR="$ROOT_DIR/data"
 HEALTH_TIMEOUT=240
@@ -44,6 +20,7 @@ HEALTH_TIMEOUT=240
 ACTION="up"
 FORCE_PULL=0
 NO_SEARCH=0
+WITH_DOCKER=0
 DOCKER_BIN=""
 COMPOSE=()
 # Имя стека: от него зависят имя compose-проекта и имена контейнеров.
@@ -75,6 +52,7 @@ parse_args() {
         case "$1" in
             --pull) FORCE_PULL=1 ;;
             --no-search) NO_SEARCH=1 ;;
+            --docker) WITH_DOCKER=1 ;;
             --down) ACTION="down" ;;
             --logs) ACTION="logs" ;;
             --status) ACTION="status" ;;
@@ -87,7 +65,7 @@ parse_args() {
 
 # run_up — основной сценарий: подготовка и запуск стека.
 run_up() {
-    local dashboard_port
+    local webapp_port
 
     # Признак «стек без SearXNG» для init-config.sh (убирает локальный MCP searxng).
     if [ "$NO_SEARCH" -eq 1 ]; then
@@ -95,7 +73,7 @@ run_up() {
     fi
 
     ensure_credentials
-    dashboard_port="$(env_get HERMES_DASHBOARD_PORT 9119)"
+    webapp_port="$(env_get HERMES_WEBAPP_PORT 9120)"
 
     resolve_projects_dir
     check_projects_permissions
@@ -108,29 +86,52 @@ run_up() {
         "${COMPOSE[@]}" pull hermes
     fi
 
+    if [ "$NO_SEARCH" -eq 1 ]; then
+        # Останавливаем ранее поднятый SearXNG: сервис не orphan, `up hermes его
+        # не тронет, а сводка сообщит, что поиск отключён.
+        "${COMPOSE[@]}" rm -sf searxng >/dev/null 2>&1 || true
+    fi
+
+    if [ "$WITH_DOCKER" -eq 0 ]; then
+        # Профиль docker не активен: убираем ранее поднятый dind, чтобы он не
+        # оставался висеть с privileged-правами без надобности.
+        "${COMPOSE[@]}" --profile docker rm -sf dind >/dev/null 2>&1 || true
+    fi
+
     log "запуск стека (проекты: $PROJECTS_DIR_ABS → $(env_get PROJECTS_TARGET /opt/data/projects))"
     if [ "$NO_SEARCH" -eq 1 ]; then
-        # Останавливаем ранее поднятый SearXNG: сервис не orphan, `up hermes`
-        # его не тронет, а сводка сообщит, что поиск отключён.
-        "${COMPOSE[@]}" rm -sf searxng >/dev/null 2>&1 || true
-        "${COMPOSE[@]}" up -d --remove-orphans hermes
+        local services=(hermes)
+        if [ "$WITH_DOCKER" -eq 1 ]; then
+            services+=(dind)
+        fi
+        "${COMPOSE[@]}" up -d --remove-orphans "${services[@]}"
     else
         "${COMPOSE[@]}" up -d --remove-orphans
     fi
 
-    if wait_for_dashboard "$dashboard_port"; then
+    if wait_for_webapp "$webapp_port"; then
         print_summary
     else
-        warn "dashboard не поднялся за ${HEALTH_TIMEOUT}s — последние строки лога:"
+        warn "webapp не поднялся за ${HEALTH_TIMEOUT}s — последние строки лога:"
         "${COMPOSE[@]}" logs --tail=40 hermes || true
         die "проверьте лог: ./run.sh --logs"
     fi
 }
 
-# run_down — останавливает и удаляет контейнеры стека.
+# compose_all — запускает compose с активным профилем docker, чтобы команды
+# управления (down/status) видели и опциональный контейнер dind.
+compose_all() {
+    if [ "$WITH_DOCKER" -eq 1 ]; then
+        "${COMPOSE[@]}" "$@"
+    else
+        "${COMPOSE[@]}" --profile docker "$@"
+    fi
+}
+
+# run_down — останавливает и удаляет контейнеры стека (данные не трогаются).
 run_down() {
     log "остановка стека"
-    "${COMPOSE[@]}" down --remove-orphans
+    compose_all down --remove-orphans
     log "данные (./data) и каталог проектов не тронуты"
 }
 
@@ -139,10 +140,10 @@ run_logs() {
     "${COMPOSE[@]}" logs -f --tail=200 hermes
 }
 
-# run_status — печатает состояние контейнеров и health dashboard.
+# run_status — печатает состояние контейнеров и health webapp.
 run_status() {
-    "${COMPOSE[@]}" ps
-    printf '\nhealth dashboard: %s\n' \
+    compose_all ps
+    printf '\nhealth webapp: %s\n' \
         "$("$DOCKER_BIN" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}нет healthcheck{{end}}' "$CONTAINER_NAME" 2>/dev/null || echo 'контейнер не создан')"
 }
 
@@ -164,12 +165,35 @@ resolve_compose() {
     fi
 
     STACK_NAME="$(env_get STACK_NAME hermes-dev)"
+    case "$STACK_NAME" in
+        ''|*[!a-z0-9_-]*|[!a-z0-9]*)
+            die "STACK_NAME=$STACK_NAME недопустим: строчные латинские буквы, цифры, «-», «_»; начинается с буквы/цифры" ;;
+    esac
     PROJECT_NAME="$STACK_NAME"
     CONTAINER_NAME="$STACK_NAME"
 
-    COMPOSE=("$DOCKER_BIN" compose -f "$COMPOSE_FILE" -p "$PROJECT_NAME")
+    COMPOSE=("$DOCKER_BIN" compose -f "$COMPOSE_FILE")
+    # Дополнительные каталоги хоста (опция): override-файл подхватывается сам.
+    if [ -f "$ROOT_DIR/$MOUNTS_FILE" ]; then
+        COMPOSE+=(-f "$MOUNTS_FILE")
+    fi
+    COMPOSE+=(-p "$PROJECT_NAME")
+
+    # Профиль docker (DinD) включается только флагом --docker; DOCKER_HOST
+    # внутри агента при этом указывает на сервис dind, а не на демон хоста.
+    if [ "$WITH_DOCKER" -eq 1 ]; then
+        export HERMES_DOCKER_HOST="tcp://dind:2375"
+        COMPOSE+=(--profile docker)
+    else
+        export HERMES_DOCKER_HOST=""
+    fi
 
     cd "$ROOT_DIR"
+    # Управляющие команды (--down/--logs/--status) не должны требовать PROJECTS_DIR:
+    # compose интерполирует все сервисы, поэтому подставляем безопасный дефолт.
+    if [ "$ACTION" != "up" ] && [ -z "$(env_get PROJECTS_DIR "")" ]; then
+        export PROJECTS_DIR="$ROOT_DIR"
+    fi
     ensure_daemon
 }
 
@@ -185,20 +209,22 @@ ensure_daemon() {
 # агент неработоспособен, а молча поднимать пустышку нельзя.
 ensure_env_file() {
     if [ -f "$ENV_FILE" ]; then
+        chmod 600 "$ENV_FILE" 2>/dev/null || true
         return 0
     fi
     cp "$ROOT_DIR/.env.example" "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
     warn "создан .env из .env.example"
     die "заполните .env (MODEL_DEFAULT + ключ провайдера) и запустите снова"
 }
 
-# ensure_credentials — гарантирует логин/пароль/секрет dashboard.
+# ensure_credentials — гарантирует логин/пароль/секрет webapp-gate.
 # Сгенерированные значения дописываются в .env (git-ignored), чтобы вход в
-# Hermes Desktop переживал перезапуски и пересборки контейнера.
+# Hermes Desktop и браузер переживал перезапуски и пересборки контейнера.
 ensure_credentials() {
     local user pass secret missing=0
 
-    user="$(env_get HERMES_DASHBOARD_USER dev)"
+    user="$(env_get HERMES_DASHBOARD_USER "")"
     pass="$(env_get HERMES_DASHBOARD_PASSWORD "")"
     secret="$(env_get HERMES_DASHBOARD_SECRET "")"
 
@@ -209,13 +235,14 @@ ensure_credentials() {
         return 0
     fi
 
-    log "генерация кредов dashboard в .env"
+    log "генерация кредов webapp-gate в .env"
     {
         printf '\n# --- %s: сгенерировано run.sh ---\n' "$STACK_NAME"
         [ -n "$user" ] || printf 'HERMES_DASHBOARD_USER=dev\n'
         [ -n "$pass" ] || printf 'HERMES_DASHBOARD_PASSWORD=%s\n' "$(gen_secret 16)"
         [ -n "$secret" ] || printf 'HERMES_DASHBOARD_SECRET=%s\n' "$(gen_secret 32)"
     } >> "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
 }
 
 # resolve_projects_dir — определяет каталог проектов хоста и экспортирует его
@@ -226,6 +253,10 @@ ensure_credentials() {
 resolve_projects_dir() {
     local candidate=""
     candidate="$(env_get PROJECTS_DIR "")"
+    case "$candidate" in
+        "~") candidate="$HOME" ;;
+        "~/"*) candidate="${HOME}${candidate#\~}" ;;
+    esac
 
     if [ -n "$candidate" ]; then
         [ -d "$candidate" ] || die "PROJECTS_DIR=$candidate не существует или не каталог (относительный путь считается от каталога стека: $ROOT_DIR)"
@@ -265,6 +296,7 @@ warn_on_uid_mismatch() {
 # ensure_data_dir — создаёт каталог данных агента.
 ensure_data_dir() {
     mkdir -p "$DATA_DIR"
+    chmod 700 "$DATA_DIR" 2>/dev/null || true
 }
 
 # check_model_config — убеждается, что модель задана, иначе агент стартует
@@ -279,9 +311,9 @@ check_model_config() {
 
 # --- Проверки после запуска --------------------------------------------------
 
-# wait_for_dashboard — ждёт готовности dashboard по healthcheck контейнера.
+# wait_for_webapp — ждёт готовности webapp-listener'а по healthcheck контейнера.
 # Health-статус none (нет healthcheck) трактуется как «порт уже отвечает».
-wait_for_dashboard() {
+wait_for_webapp() {
     local port="$1" deadline=$((SECONDS + HEALTH_TIMEOUT)) status
     while [ "$SECONDS" -lt "$deadline" ]; do
         status="$("$DOCKER_BIN" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER_NAME" 2>/dev/null || true)"
@@ -317,11 +349,10 @@ port_open() {
 
 # --- Итоговая информация -----------------------------------------------------
 
-# print_summary — печатает адреса, креды и куда смонтированы проекты.
+# print_summary — печатает адрес, креды, проекты и состояние Docker-песочницы.
 print_summary() {
-    local dashboard_port webapp_port host_ip dashboard_user dashboard_pass projects_target
-    dashboard_port="$(env_get HERMES_DASHBOARD_PORT 9119)"
-    webapp_port="$(env_get HERMES_WEBAPP_PORT 9123)"
+    local webapp_port host_ip dashboard_user dashboard_pass projects_target
+    webapp_port="$(env_get HERMES_WEBAPP_PORT 9120)"
     projects_target="$(env_get PROJECTS_TARGET /opt/data/projects)"
     host_ip="$(detect_host_ip)"
     dashboard_user="$(env_get HERMES_DASHBOARD_USER dev)"
@@ -331,27 +362,39 @@ print_summary() {
 
 Hermes Agent (локальный стек) запущен.
 
-  Hermes Desktop — Settings → Gateways:
-      адрес:  ${host_ip}:${dashboard_port}   (или 127.0.0.1:${dashboard_port})
+  Webapp:  http://${host_ip}:${webapp_port}
+           http://127.0.0.1:${webapp_port}
       логин:  ${dashboard_user}
-      пароль: ${dashboard_pass:-(не задан — dashboard не стартует)}
+      пароль: ${dashboard_pass:-(не задан — webapp не стартует)}
 
-  Webapp (Desktop в браузере): http://${host_ip}:${webapp_port}
-      логин/пароль те же, что у dashboard
+  Hermes Desktop — Settings → Machines → Saved connections → Add connection:
+      вид:      Remote machine
+      Machine URL: ${host_ip}:${webapp_port}
+      вход:     Sign in (логин/пароль выше) или Session token (HERMES_SESSION_TOKEN)
 
   Проекты:        ${PROJECTS_DIR_ABS}  →  ${projects_target}
   Данные агента:  ./data
 
 EOF
 
-    if ! port_open "$dashboard_port"; then
-        warn "порт $dashboard_port не отвечает из этой оболочки (healthcheck при этом пройден); при запуске стека внутри другого Docker проверяйте порт на хосте Docker-демона"
+    if ! port_open "$webapp_port"; then
+        warn "порт $webapp_port не отвечает из этой оболочки (healthcheck при этом пройден); при запуске стека внутри другого Docker проверяйте порт на хосте Docker-демона"
     fi
 
     if [ "$NO_SEARCH" -eq 1 ]; then
         printf '  SearXNG:        отключён (--no-search), инструмент веб-поиска не работает\n'
     else
         printf '  SearXNG:        http://%s-searxng:8080 (внутри сети стека)\n' "$STACK_NAME"
+    fi
+
+    if [ "$WITH_DOCKER" -eq 1 ]; then
+        printf '  Docker:         включён (--docker): изолированный dind, тома в ./data/docker-dind\n'
+    else
+        printf '  Docker:         выключен (безопасный режим); включить: ./run.sh --docker\n'
+    fi
+
+    if [ -f "$ROOT_DIR/$MOUNTS_FILE" ]; then
+        printf '  Доп. каталоги:  %s\n' "$MOUNTS_FILE"
     fi
 
     cat <<EOF
@@ -376,21 +419,26 @@ detect_host_ip() {
 
 # --- Утилиты -----------------------------------------------------------------
 
-# env_get — читает переменную: окружение приоритетнее .env (как в compose),
-# затем значение из .env, затем fallback.
-# Значение из .env нормализуется как в compose: снимаются CR (файл, сохранённый
-# в Windows), обрамляющие кавычки и inline-комментарий после « #».
+# env_get — читает переменную: окружение приоритетнее .env (как в compose,
+# пустая переменная окружения тоже считается заданной), затем .env, затем fallback.
+# Значение из .env: снимаются CR (Windows), кавычки; inline « #» режется только
+# у некавыченного значения (в кавычках это часть значения, как в compose).
 env_get() {
-    local name="$1" fallback="${2:-}" value
-    value="$(printenv "$name" 2>/dev/null || true)"
-    if [ -z "$value" ] && [ -f "$ENV_FILE" ]; then
+    local name="$1" fallback="${2:-}" value quoted=0
+    if value="$(printenv "$name" 2>/dev/null)"; then
+        printf '%s' "$value"
+        return 0
+    fi
+    if [ -f "$ENV_FILE" ]; then
         value="$(grep -E "^${name}=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
         value="${value%$'\r'}"
         case "$value" in
-            \"*\") value="${value#\"}"; value="${value%\"}" ;;
-            \'*\') value="${value#\'}"; value="${value%\'}" ;;
+            \"*\") quoted=1; value="${value#\"}"; value="${value%\"}" ;;
+            \'*\') quoted=1; value="${value#\'}"; value="${value%\'}" ;;
         esac
-        value="${value%% #*}"
+        if [ "$quoted" -eq 0 ]; then
+            value="${value%% #*}"
+        fi
     fi
     printf '%s' "${value:-$fallback}"
 }
@@ -427,7 +475,8 @@ usage() {
 run.sh — локальный запуск Hermes Agent (docker-compose.yaml)
 
 Использование:
-  ./run.sh                 запуск
+  ./run.sh                 запуск (без привилегированного DinD)
+  ./run.sh --docker        + опциональный Docker-in-Docker демон
   ./run.sh --pull          принудительно обновить образ из реестра
   ./run.sh --no-search     без SearXNG (только агент)
   ./run.sh --logs          логи агента в реальном времени
@@ -438,8 +487,7 @@ run.sh — локальный запуск Hermes Agent (docker-compose.yaml)
 Переменные окружения:
   PROJECTS_DIR            каталог проектов хоста (по умолчанию ../projects)
   PROJECTS_TARGET         точка монтирования в контейнере
-  HERMES_DASHBOARD_PORT   host-порт dashboard (по умолчанию 9119)
-  HERMES_WEBAPP_PORT      host-порт webapp (по умолчанию 9123)
+  HERMES_WEBAPP_PORT      host-порт webapp (по умолчанию 9120)
   DOCKER_BIN              путь к docker CLI (по умолчанию docker из PATH)
 EOF
 }

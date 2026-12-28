@@ -11,7 +11,9 @@
 
 # Секреты
 .env
+.env.server
 .env.local
+docker-compose.mounts.yaml
 
 # Состояние стека: сессии, память, рантайм-конфиг, образы вложенного Docker
 data/

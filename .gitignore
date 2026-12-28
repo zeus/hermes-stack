@@ -5,8 +5,11 @@
 
 # Секреты и состояние стека
 .env
+.env.server
 .env.local
 data/
+# Локальный override с личными путями к доп. каталогам
+docker-compose.mounts.yaml
 
 # Логи и временные файлы
 *.log
